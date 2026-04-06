@@ -1,0 +1,599 @@
+Build a production-usable Python reverse proxy application named `pyrouter` using `aiohttp` that runs on port `5900` and implements:
+
+1. Linux-user login via PAM
+2. A home page and login page served by the proxy itself under the `def` service
+3. Reverse proxying to multiple localhost backend services based on a hidden backend-selection mechanism
+4. HTML injection to patch browser behavior
+5. WebSocket proxying and WebSocket-path rewriting
+6. Heuristic backend routing for plain browser navigations using the most recent qualifying tracking-WebSocket DISCONNECT event
+7. Installation under `/opt/pyrouter` with `pyenv`/venv and `systemd`
+
+Do NOT redesign the architecture. Implement exactly the architecture described below, even if it is hacky.
+
+==================================================
+HIGH-LEVEL ARCHITECTURE
+==================================================
+
+The visible browser URL should normally stay under:
+
+- `/X-My-Backend/def/login`
+- `/X-My-Backend/def/home`
+- `/X-My-Backend/def/...`
+
+The user should NOT normally see `/X-My-Backend/{real_backend}/...` in the browser URL, except for `def`.
+
+Real backend attachment is hidden and inferred by the proxy.
+
+There are multiple backend services running locally on different localhost ports. They are configured in a local `ports.ini` file like:
+
+```ini
+[ports]
+def=5900
+matlabservice=5151
+pythonserver=7001
+otherservice=8123
+````
+
+The left side is the backend ID.
+The right side is the localhost port.
+
+The proxy itself listens on port `5900`.
+
+The proxy serves its own built-in pages under `def`:
+
+* `/X-My-Backend/def/login`
+* `/X-My-Backend/def/home`
+* `/X-My-Backend/def/logout`
+* `/X-My-Backend/def/static/...`
+* a tracking WebSocket endpoint under `def`
+
+The proxy must support:
+
+* HTTP reverse proxying
+* WebSocket reverse proxying
+* HTML response injection
+* PAM auth
+* session cookies
+* heuristic backend routing
+
+==================================================
+VERY IMPORTANT ROUTING MODEL
+============================
+
+There are 3 ways a request gets associated with a backend:
+
+1. EXPLICIT HEADER
+   If request header `X-My-Backend` is present, use that backend.
+
+2. EXPLICIT WEBSOCKET PATH
+   For actual app WebSockets only, injected JS should secretly rewrite same-origin WebSocket URLs so the network request goes to:
+   `/X-My-Backend/{backend_id}/{original_path}`
+   while the app code thinks it is still connecting to the original URL.
+   The visible page URL should still remain under `def`.
+   The proxy should detect this path form and route that WebSocket to the specified backend.
+
+3. FALLBACK HEURISTIC FOR PLAIN NAVIGATION / REDIRECT / OTHER REQUESTS WITH NO HEADER
+   If no `X-My-Backend` header is present and the request path is not an explicit real-backend websocket/proxy path, then:
+
+   * look up the most recent qualifying tracking-WebSocket DISCONNECT event
+   * it must belong to the same authenticated user/session
+   * it must be within a configurable time window (default ~10 seconds)
+   * it must not already have been consumed for routing
+   * if found, use that backend for this request and mark that disconnect event as consumed
+   * otherwise fall back safely to `def` or return an appropriate error/redirect depending on route
+
+IMPORTANT:
+
+* Qualification for the fallback heuristic is based on TRACKING WEBSOCKET DISCONNECT ONLY
+* NOT connect
+* connect events must NOT be used as qualifying events for fallback routing
+* only disconnect matters for that logic
+
+==================================================
+WHY THIS EXISTS
+===============
+
+The goal is to let:
+
+* one authenticated Linux user
+* have multiple browser tabs
+* attached to different hidden backends
+* without exposing backend IDs in the visible browser URL
+* while still allowing fetch/XHR to explicitly tell the proxy the backend
+* and allowing plain navigations to be inferred by the most recent relevant tracking-WebSocket disconnect
+
+Do NOT change this model into a cleaner explicit-path-only system.
+
+==================================================
+AUTHENTICATION REQUIREMENTS
+===========================
+
+EVERY USER MUST LOGIN.
+
+Use PAM against the local Linux machine users.
+
+Requirements:
+
+* login page at `/X-My-Backend/def/login`
+* home page at `/X-My-Backend/def/home`
+* logout page/endpoint at `/X-My-Backend/def/logout`
+* successful login redirects to `/X-My-Backend/def/home`
+* unauthenticated requests should redirect to login unless they are:
+
+  * login page
+  * login POST
+  * static assets needed by login
+  * maybe favicon/health if implemented
+* store authenticated Linux username in session
+* every proxied upstream request should include:
+
+  * `X-Authenticated-Linux-User: {username}`
+  * `X-Forwarded-Backend: {backend_id}`
+* log login success/failure with username and client IP
+* never log plaintext passwords
+
+Use a proper PAM binding such as `python-pam` or equivalent.
+Do NOT shell out insecurely with passwords.
+
+==================================================
+SESSION / COOKIE REQUIREMENTS
+=============================
+
+Use signed session cookies or opaque session IDs.
+
+Cookie requirements:
+
+* HttpOnly
+* SameSite=Lax
+* Secure configurable by config/env because TLS may not initially exist
+
+Session should contain at minimum:
+
+* authenticated Linux username
+* any server-side session identifier needed for correlation
+* current/last backend if useful for UI only
+
+IMPORTANT:
+Do NOT rely on a tab ID for the fallback-routing naked-navigation case.
+The design must work without requiring a tab ID on the first plain redirected/native navigation request.
+You may still use tab-local JS state internally if helpful, but the fallback routing decision must be based on:
+
+* authenticated user/session
+* most recent qualifying tracking-WebSocket disconnect
+* time window
+* consumed/not consumed state
+
+==================================================
+PORTS.INI BEHAVIOR
+==================
+
+Read a local changing `ports.ini`.
+
+Requirements:
+
+* dynamic reload when `ports.ini` changes
+* mtime-based reload is fine
+* or reload per request if simple and safe
+* log reload events
+* if backend ID missing => 404
+* if mapped backend port unavailable => 502 friendly page
+
+`ports.ini` example:
+
+```ini
+[ports]
+def=5900
+matlabservice=5151
+pythonserver=7001
+```
+
+`def` refers to the proxy’s own built-in app namespace/routes, not normal upstream proxying.
+
+==================================================
+BUILT-IN DEF ROUTES
+===================
+
+Implement these directly in `pyrouter` itself, not proxied elsewhere:
+
+* `GET /X-My-Backend/def/login`
+* `POST /X-My-Backend/def/login`
+* `GET /X-My-Backend/def/home`
+* `POST or GET /X-My-Backend/def/logout`
+* `GET /X-My-Backend/def/static/...`
+* tracking websocket endpoint, for example:
+
+  * `/X-My-Backend/def/tracker-ws`
+* optionally:
+
+  * `/X-My-Backend/def/` => redirect to home if authenticated else login
+
+Home page requirements:
+
+* show logged-in Linux username
+* show all configured backends from `ports.ini` except `def`
+* show backend IDs and ports
+* show simple instructions
+* show logout link/button
+* clean simple server-rendered HTML with minimal CSS
+
+==================================================
+TRACKING WEBSOCKET REQUIREMENTS
+===============================
+
+This is NOT the app’s real backend websocket.
+This is a special proxy-owned websocket served under `def`.
+
+Purpose:
+
+* track the current hidden backend for a page/tab
+* provide a disconnect event that can later be used as a routing hint
+
+Behavior:
+
+* injected JS opens a tracking websocket to the proxy’s `def` endpoint
+* tracking websocket must communicate the current backend ID
+* when the page unloads / reloads / full navigation happens, this websocket should naturally disconnect
+* on DISCONNECT, the proxy must store an in-memory disconnect record:
+
+  * authenticated user/session identity
+  * backend_id
+  * disconnect timestamp
+  * consumed flag false initially
+  * any extra metadata helpful for debugging
+* fallback routing may consume one such event if within window
+
+IMPORTANT:
+
+* fallback qualification must be based only on DISCONNECT events
+* not on CONNECT events
+* do not use connect events as a routing hint
+
+In-memory state is acceptable.
+No database needed.
+
+Also:
+
+* periodic cleanup of old disconnect records
+* configurable disconnect window, default around 10 seconds
+
+==================================================
+HTML INJECTION REQUIREMENTS
+===========================
+
+For proxied HTML responses only:
+
+* inject a small overlay/sidebar showing:
+
+  * logged-in Linux username
+  * current backend ID if known
+* inject JavaScript that:
+
+  1. monkeypatches `fetch` to include header `X-My-Backend: {backend_id}`
+  2. monkeypatches `XMLHttpRequest` to include header `X-My-Backend: {backend_id}`
+  3. monkeypatches `WebSocket` so same-origin websocket URLs are secretly rewritten from:
+     `/whatever`
+     to
+     `/X-My-Backend/{backend_id}/whatever`
+     or equivalent full same-origin rewritten URL
+     before creating the real websocket
+     BUT the app code should think it is using the original websocket URL
+  4. opens and maintains the special tracking websocket to `/X-My-Backend/def/...`
+     and sends the current backend info as needed
+  5. closes/lets-close naturally during unload/navigation
+
+IMPORTANT:
+
+* Only actual WebSocket network URLs should be rewritten to include `/X-My-Backend/{backend_id}/...`
+* The visible page URL in the browser should remain under `def`
+* Normal page links/navigations should NOT be rewritten to expose backend IDs
+* Only rewrite same-origin websocket URLs
+* Do not break cross-origin websocket URLs
+* handle `/path`, `ws://`, `wss://`, absolute same-origin `http/https`-derived websocket endpoints if reasonably possible
+
+Injection placement:
+
+* before `</body>` if present
+* else append to end
+* only for `text/html`
+* not for binary/non-HTML content
+
+To simplify rewriting:
+
+* it is acceptable to strip `Accept-Encoding` on upstream HTML requests so response bodies are plain and easy to modify
+
+==================================================
+TAB-LOCAL BACKEND SELECTOR UI (REQUIRED)
+==================================================
+
+The injected HTML/JS MUST include a visible UI element (overlay or side panel) on EVERY HTML page that allows the user to SELECT and CHANGE the backend for THAT TAB ONLY.
+
+Requirements:
+
+- The backend selection MUST be stored in sessionStorage (NOT cookies)
+- This ensures different tabs can use different backends simultaneously
+
+- The UI should:
+  - be a small fixed overlay (e.g. top-right or side tab)
+  - include a dropdown or list of available backends (excluding "def")
+  - show the currently selected backend
+  - allow switching backend instantly
+
+- When the backend is changed:
+  - update sessionStorage value
+  - all future fetch/XHR must use the new backend via X-My-Backend header
+  - all future WebSocket connections must use the new backend via rewritten path
+  - the tracking websocket must:
+    - either reconnect or send an update indicating the new backend
+
+- On page load:
+  - read backend from sessionStorage
+  - if none exists, choose a default (e.g. first backend or "def")
+  - initialize tracking websocket with that backend
+
+- The UI must be injected into ALL HTML responses (except login page optionally)
+
+- The UI must be lightweight (pure JS + minimal CSS, no frameworks)
+
+- The UI must NOT modify the browser URL
+- The UI must NOT rely on cookies for backend selection
+
+- The UI must visually indicate:
+  - current backend
+  - logged-in user
+
+==================================================
+
+==================================================
+PROXYING RULES
+==============
+
+Need HTTP and WebSocket reverse proxy support.
+
+Support:
+
+* GET
+* POST
+* PUT
+* PATCH
+* DELETE
+* HEAD
+* OPTIONS
+* WebSocket upgrade
+
+Preserve:
+
+* query strings
+* status codes
+* response bodies
+* relevant headers except hop-by-hop headers
+
+Normalize/remove hop-by-hop headers correctly.
+
+Support large uploads reasonably.
+
+Add timeouts and error logging.
+
+==================================================
+REQUEST CLASSIFICATION LOGIC
+============================
+
+Implement routing classification carefully.
+
+Case A: built-in def routes
+If request path is one of the built-in def routes (login/home/logout/static/tracker-ws/etc), handle directly in pyrouter.
+
+Case B: explicit backend websocket/proxy path
+If request path matches:
+`/X-My-Backend/{backend_id}/{rest...}`
+and `{backend_id}` is NOT `def`,
+then treat this as an explicit backend-routed request and proxy to that backend.
+This path form mainly exists for secretly rewritten websocket URLs and possibly internal proxy mechanics.
+Users should not normally type or browse these URLs manually.
+
+Case C: all other authenticated requests under def-visible browsing flow
+If request has `X-My-Backend`, use it.
+
+Else if no header:
+
+* look up latest qualifying unconsumed disconnect event for same authenticated user/session within configured window
+* if found, use its backend and mark consumed
+* else route to def if appropriate or return a safe error / login redirect / home redirect depending on the request
+
+IMPORTANT:
+For plain navigations with no header, disconnect-event fallback is the intended mechanism.
+Do not invent a different routing rule.
+
+==================================================
+SECURITY / SAFETY REQUIREMENTS
+==============================
+
+* only authenticated users may access non-login pages
+* validate backend IDs against `ports.ini`
+* no path traversal
+* friendly error pages for 404/502
+* simple CSRF protection on login form
+* never expose local files
+* log clearly but avoid sensitive data
+* do not proxy arbitrary hosts; only localhost ports from `ports.ini`
+
+==================================================
+INSTALLATION REQUIREMENTS
+=========================
+
+Create all project files necessary.
+
+Install target:
+
+* `/opt/pyrouter`
+
+Need:
+
+1. application code
+2. templates
+3. static files
+4. requirements.txt
+5. ports.ini.example
+6. systemd service file
+7. install-service.sh
+8. README.md
+
+==================================================
+PYTHON ENV REQUIREMENTS
+=======================
+
+Use `pyenv` if available.
+If not available, fall back to `python3 -m venv`.
+
+Create a virtualenv for the service.
+Install dependencies there.
+
+==================================================
+INSTALL-SERVICE.SH REQUIREMENTS
+===============================
+
+Create `install-service.sh` that:
+
+* creates `/opt/pyrouter` if missing
+* copies files into `/opt/pyrouter`
+* preserves an existing `/opt/pyrouter/ports.ini` if already customized
+* if missing, copies `ports.ini.example` to `/opt/pyrouter/ports.ini`
+* creates/updates virtualenv using pyenv if possible else venv
+* installs requirements
+* installs systemd service file to `/etc/systemd/system/pyrouter.service`
+* runs `systemctl daemon-reload`
+* enables service
+* restarts or starts service
+* prints useful status and next steps
+
+==================================================
+SYSTEMD SERVICE REQUIREMENTS
+============================
+
+Service should:
+
+* run from `/opt/pyrouter`
+* use working directory `/opt/pyrouter`
+* listen on `0.0.0.0:5900` by default
+* allow host/port configurable by environment variables if easy
+* restart on failure
+* log to journald
+* start on boot
+
+==================================================
+PROJECT STRUCTURE SUGGESTION
+============================
+
+Use something like:
+
+pyrouter/
+app.py
+auth.py
+proxy.py
+config.py
+sessions.py
+tracking.py
+inject.py
+templates/
+login.html
+home.html
+error.html
+static/
+base.css
+requirements.txt
+ports.ini.example
+pyrouter.service
+install-service.sh
+README.md
+
+==================================================
+IMPLEMENTATION DETAILS I CARE ABOUT
+===================================
+
+* clean readable code
+* Python 3.12+ style
+* type hints where reasonable
+* comments on tricky logic
+* robust URL joining
+* proper websocket proxying in both directions
+* in-memory disconnect record store with cleanup
+* explicit consumed/not-consumed logic for disconnect records
+* configuration for disconnect window (default ~10s)
+* HTML injection that is minimally invasive
+* overlay should be small and simple
+* login/home should be server-rendered with Jinja2
+* auth failure message on login page
+* support for query strings exactly preserved
+* upstream headers:
+
+  * `X-Authenticated-Linux-User`
+  * `X-Forwarded-Backend`
+  * `X-Forwarded-For`
+  * `X-Forwarded-Proto`
+  * `X-Forwarded-Host`
+* handle `Set-Cookie` carefully when proxying
+
+==================================================
+README REQUIREMENTS
+===================
+
+README must explain:
+
+* what pyrouter does
+* overall architecture
+* why routing is based on header + hidden websocket rewrite + disconnect heuristic
+* how PAM login works
+* ports.ini format
+* install instructions
+* how to start/stop/check logs
+* how disconnect-based fallback works
+* limitations and race conditions of the heuristic
+* how to add/remove backends
+* example URLs and usage
+
+==================================================
+ACCEPTANCE CRITERIA
+===================
+
+The finished project should support this flow:
+
+1. install and run service on port 5900
+2. user visits `http://HOST:5900/X-My-Backend/def/login`
+3. user logs in with a real Linux username/password via PAM
+4. user is redirected to `/X-My-Backend/def/home`
+5. home page shows available backends from `ports.ini`
+6. user opens or reaches pages under the def-visible browsing flow
+7. injected JS knows the hidden current backend
+8. fetch/XHR requests include `X-My-Backend`
+9. same-origin app WebSocket URLs are secretly rewritten so the network request goes to `/X-My-Backend/{backend_id}/...`
+10. proxy routes those websocket requests to the real backend
+11. tracking websocket under def disconnects on full navigation/reload/tab close
+12. proxy stores disconnect events in memory
+13. a subsequent plain request without `X-My-Backend` can be routed by consuming the latest qualifying disconnect for that authenticated user/session within the time window
+14. upstream receives authenticated Linux username and backend headers
+15. multiple tabs for the same logged-in user can end up associated with different hidden backends through this mechanism, acknowledging heuristic limitations
+16. install-service.sh installs everything to `/opt/pyrouter` and configures systemd
+
+==================================================
+IMPORTANT NON-GOALS
+===================
+
+Do NOT:
+
+* redesign this into explicit backend IDs in visible page URLs
+* require a tab ID for the naked redirect/navigation fallback case
+* replace the disconnect heuristic with a different architecture
+* move the whole thing to nginx/lua
+* simplify away the tracking websocket concept
+
+==================================================
+NOW DO THE WORK
+===============
+
+Generate the full project with all files populated, not just a sketch.
+Include complete code for every file.
+
+
+
+=====THEN I SAID=====
+
+Okay now create a certs directory, generate certs, and make the server serve over https using the self-signed certs

@@ -1,0 +1,21 @@
+[Unit]
+Description=pyrouter aiohttp reverse proxy
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/pyrouter
+Environment=PYROUTER_HOST=0.0.0.0
+Environment=PYROUTER_PORT=5900
+Environment=PYROUTER_PORTS_FILE=/opt/pyrouter/ports.ini
+Environment=PYROUTER_COOKIE_SECURE=false
+ExecStart=/opt/pyrouter/.venv/bin/python /opt/pyrouter/app.py
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pyrouter Login</title>
+  <link rel="stylesheet" href="/X-My-Backend/def/static/base.css">
+</head>
+<body class="auth-page">
+  <main class="card auth-card">
+    <h1>pyrouter</h1>
+    <p>Sign in with your Linux username/password (PAM).</p>
+
+    {% if error %}
+      <div class="error">{{ error }}</div>
+    {% endif %}
+
+    <form method="post" action="/X-My-Backend/def/login" autocomplete="off">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label for="username">Linux Username</label>
+      <input id="username" name="username" type="text" required>
+
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" required>
+
+      <button type="submit">Login</button>
+    </form>
+  </main>
+</body>
+</html>

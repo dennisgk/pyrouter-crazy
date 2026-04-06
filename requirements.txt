@@ -1,0 +1,5 @@
+aiohttp==3.10.11
+aiohttp-jinja2==1.6
+Jinja2==3.1.4
+python-pam==2.0.2
+six==1.17.0

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pyrouter Home</title>
+  <link rel="stylesheet" href="/X-My-Backend/def/static/base.css">
+</head>
+<body>
+  <main class="card">
+    <h1>pyrouter Home</h1>
+    <p>Authenticated Linux user: <strong>{{ username }}</strong></p>
+
+    <h2>Configured Backends</h2>
+    {% if backends %}
+      <table>
+        <thead>
+          <tr><th>Backend ID</th><th>Port</th></tr>
+        </thead>
+        <tbody>
+          {% for backend, port in backends %}
+            <tr><td>{{ backend }}</td><td>{{ port }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p>No backends configured in <code>ports.ini</code> (except <code>def</code>).</p>
+    {% endif %}
+
+    <h2>Usage Notes</h2>
+    <ul>
+      <li>Visible URL stays under <code>/X-My-Backend/def/...</code>.</li>
+      <li>Injected overlay on proxied pages controls per-tab backend via <code>sessionStorage</code>.</li>
+      <li>Fallback navigation routing consumes latest tracker WebSocket DISCONNECT event within {{ disconnect_window_seconds }} seconds.</li>
+    </ul>
+
+    <p><a class="button-link" href="/X-My-Backend/def/logout">Logout</a></p>
+  </main>
+</body>
+</html>
